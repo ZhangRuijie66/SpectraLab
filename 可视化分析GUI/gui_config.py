@@ -4,12 +4,18 @@ import sys
 from pathlib import Path
 
 # 默认工作区（目录树的初始根目录，用户可更改并记住）
-# Windows 默认打开项目自带的示例数据；macOS/Linux 上该路径不存在，回退到用户目录
-# （gui_data._get_saved_workspace 对不存在的路径还会再兜底到 Path.home()）
-if sys.platform == 'win32':
-    DEFAULT_WORKSPACE = r'D:\北大\光谱工具\示例数据'
-else:
-    DEFAULT_WORKSPACE = str(Path.home() / 'Documents')
+#
+# v5.0.9：**不再写死任何本机路径**。此前这里是一个指向开发者本机
+# "示例数据" 目录的绝对路径常量。后果有两层：
+#   1) 公开仓库（ZhangRuijie66/SpectraLab 是 public）里暴露出开发者本机的
+#      盘符与目录结构；打包成 exe 后这串路径还会被**逐字节**带进产物，
+#      谁拿到 exe 都能 strings 出来。
+#   2) 用户拿到 exe 拷到别的电脑上，该路径必然不存在（它只是"写在里面的
+#      字符串"，不是随包发的数据），首次启动的行为与"没有默认值"等价。
+# 现在统一返回空串，表示"未设置工作区"：调用方（gui_data._get_saved_workspace
+# / _dialog_start_dir）见空即回退到 Path.home()，目录树保持未设置状态，
+# 由用户自己选文件夹。
+DEFAULT_WORKSPACE = ''
 
 # 全局界面字体（Qt 控件用；matplotlib 中文字体在 gui_ui.setup_chinese_font 按候选表挑选）
 if sys.platform == 'darwin':
@@ -32,9 +38,9 @@ APP_NAME = "光谱可视化分析工具"
 # v5.0.1 起修正一处设计错误：先前让 PATCH 位承载"修复类别"（.1=数值 .2=产物），
 # 同类修复做第二次时必然撞号，两位编码又要求使用者背表。三段的位置只够装
 # "序号"，装不下"类别+序号"两维信息——类别改写进 CHANGELOG 首行的「类型」纯文字。
-APP_VERSION = "5.0.8"
+APP_VERSION = "5.1.0"
 # 最近一次更新的日期（入口界面"帮助"中显示）
-RELEASE_DATE = "2026-11-14"
+RELEASE_DATE = "2026-11-27"
 
 # ---- 全局设计主题（现代化浅色主题的统一色板）----
 # 中性色

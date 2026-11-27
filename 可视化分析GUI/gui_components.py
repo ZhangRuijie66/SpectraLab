@@ -42,6 +42,70 @@ def resource_path(name):
     return None
 
 
+def load_app_pixmap(name, size):
+    """按目标显示尺寸加载应用图标，**挑最大的一档**再缩小（v5.1.0）。
+
+    为什么需要它：``app_icon.ico`` 里含 16/32/48/64/128/256 六档，但
+    ``QPixmap(path)`` 直接读时默认只取 **16×16** 那一档——实测
+    ``QPixmap('app_icon.ico').width()`` 就是 16。拿 16px 去显示 44px，
+    等于放大 2.75 倍；在 200% 缩放的屏幕上 Qt 还要再放大一倍（88px），
+    于是启动画面里的图标明显发糊、边缘一圈锯齿。
+
+    修法：用 ``QImageReader`` 逐档 ``jumpToImage``，取不小于目标尺寸的最小
+    一档（没有更大档则取最大档），再 ``scaled`` 到目标尺寸。这样 44px/88px
+    都能拿到原生分辨率或接近的档位，缩小时是平滑降采样。
+
+    :param name: 资源名（经 ``resource_path`` 定位）
+    :param size: 目标逻辑像素边长
+    :return: QPixmap；任何一步失败返回**空 QPixmap**（调用方自行判断 isNull）
+    """
+    from PyQt5.QtGui import QImageReader, QPixmap
+
+    path = resource_path(name)
+    if not path:
+        return QPixmap()
+    try:
+        reader = QImageReader(path)
+        if not reader.canRead():
+            return QPixmap()
+
+        # 收集全部档位 (序号, 边长)
+        cands = []
+        for i in range(max(0, reader.imageCount())):
+            reader.jumpToImage(i)
+            sz = reader.size()
+            if sz.isValid() and sz.width() > 0:
+                cands.append((i, sz.width()))
+
+        if cands:
+            # 优先「不小于目标尺寸的最小档」（够清晰又不浪费）；
+            # 没有更大的档就退而取最大档（此时只能放大，但已是源里最好的）。
+            ge = [c for c in cands if c[1] >= size]
+            idx = min(ge, key=lambda c: c[1])[0] if ge else max(cands, key=lambda c: c[1])[0]
+            reader.jumpToImage(idx)
+            img = reader.read()
+            if not img.isNull():
+                pm = QPixmap.fromImage(img)
+                if pm.width() == size and pm.height() == size:
+                    return pm
+                return pm.scaled(size, size, Qt.KeepAspectRatio,
+                                 Qt.SmoothTransformation)
+
+        # 单档普通图（PNG 等）：直接读，过大则平滑缩小
+        pm = QPixmap(path)
+        if pm.isNull():
+            return pm
+        if pm.width() > size or pm.height() > size:
+            return pm.scaled(size, size, Qt.KeepAspectRatio,
+                             Qt.SmoothTransformation)
+        return pm
+    except Exception:
+        try:
+            return QPixmap(path)
+        except Exception:
+            return QPixmap()
+
+
 class PlotWorker(QThread):
     """后台绘图线程，避免界面卡顿。
 

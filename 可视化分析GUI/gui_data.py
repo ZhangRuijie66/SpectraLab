@@ -67,17 +67,23 @@ class DataMixin:
             log_exception("加载目录失败", e)
 
     def _get_saved_workspace(self):
-        """读取上次保存的工作区；若已失效则回退到默认工作区"""
+        """读取上次保存的工作区；若已失效则回退到默认工作区。
+
+        v5.0.9：DEFAULT_WORKSPACE 改成空串后，**不能再拿 Path.home() 冒充工作区**——
+        那样界面会把"用户从没设过工作区"显示成某个具体用户目录，
+        用户以为自己设过，也分不清哪些目录是自己选的。现在返回空串表示
+        "未设置"，由调用方（gui_ui.create_tree_panel）另取浏览起点。
+        """
         try:
             saved = self.settings.value("workspace", "", str)
             if saved and Path(saved).is_dir():
                 return str(saved)
         except Exception:
             pass
-        # 默认工作区（可能含 Windows 路径）；若不存在（如在 macOS 上）则回退到用户主目录
+        # 默认工作区（可能含 Windows 路径）；若不存在（如在 macOS 上）则为未设置
         if DEFAULT_WORKSPACE and Path(DEFAULT_WORKSPACE).is_dir():
             return DEFAULT_WORKSPACE
-        return str(Path.home())
+        return ''
 
     @staticmethod
     def _short_path(p, max_parts=2):
@@ -917,6 +923,12 @@ class DataMixin:
                     return
             # 短任务直接中止；长任务在用户确认后中止（都会 wait 等线程结束）
             self._cancel_plotting(wait_ms=5000)
+        # v5.1.0：更新检查线程同理——QThread 在运行中被销毁会让进程 abort
+        # （0xC0000409，无 traceback）。这里先等它结束。
+        try:
+            self._stop_update_worker()
+        except Exception as e:
+            log_exception("停止更新检查线程失败", e)
         try:
             self._save_session()
         except Exception as e:

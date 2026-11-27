@@ -26,6 +26,50 @@ from gui_config import (
 )
 
 
+def _hi_res_pixmap(path, size):
+    """按目标显示尺寸挑**最大一档**加载图标（v5.1.0）。
+
+    为什么不能直接 ``QPixmap(path)``：``app_icon.ico`` 里含
+    16/32/48/64/128/256 六档，而 ``QPixmap`` 读多档 ICO 时只取**第一档**
+    （实测得到 16×16）。拿 16px 显示 44px 等于放大 2.75 倍，200% 缩放的
+    屏幕上还要再放大一倍——这正是启动画面图标发糊、边缘一圈锯齿的原因。
+
+    本模块有一条硬约束：**只允许依赖 PyQt5 与 gui_config**（它必须赶在
+    matplotlib/numpy 之前出现），所以这里不 import gui_components，直接用
+    QImageReader 逐档挑选。逻辑与 ``gui_components.load_app_pixmap`` 同义，
+    但保持零重依赖。
+    """
+    from PyQt5.QtGui import QImageReader
+
+    try:
+        reader = QImageReader(path)
+        if not reader.canRead():
+            return QPixmap(path) if path else QPixmap()
+        cands = []
+        for i in range(max(0, reader.imageCount())):
+            reader.jumpToImage(i)
+            sz = reader.size()
+            if sz.isValid() and sz.width() > 0:
+                cands.append((i, sz.width()))
+        if cands:
+            ge = [c for c in cands if c[1] >= size]
+            idx = min(ge, key=lambda c: c[1])[0] if ge else max(cands, key=lambda c: c[1])[0]
+            reader.jumpToImage(idx)
+            img = reader.read()
+            if not img.isNull():
+                pm = QPixmap.fromImage(img)
+                if pm.width() == size and pm.height() == size:
+                    return pm
+                return pm.scaled(size, size, Qt.KeepAspectRatio,
+                                 Qt.SmoothTransformation)
+    except Exception:
+        pass
+    pm = QPixmap(path) if path else QPixmap()
+    if not pm.isNull() and (pm.width() > size or pm.height() > size):
+        return pm.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return pm
+
+
 def _resource_path(name):
     """定位资源文件（打包后 sys._MEIPASS / 源码运行脚本目录），与 gui_components 同逻辑但保持零重依赖。"""
     candidates = []
@@ -105,10 +149,11 @@ class StartupSplash(QWidget):
         icon_path = _resource_path(APP_ICON_FILENAME)
         icon_label = QLabel()
         if icon_path:
-            pm = QPixmap(icon_path)
+            # v5.1.0：按显示尺寸挑最大档加载（原来 QPixmap(path) 只取到 16×16，
+            # 放大到 44px 后明显发糊）
+            pm = _hi_res_pixmap(icon_path, 44)
             if not pm.isNull():
-                icon_label.setPixmap(pm.scaled(44, 44, Qt.KeepAspectRatio,
-                                               Qt.SmoothTransformation))
+                icon_label.setPixmap(pm)
             self.setWindowIcon(QIcon(icon_path))
         head.addWidget(icon_label)
         title = QLabel(APP_NAME)

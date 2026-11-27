@@ -368,6 +368,118 @@ class UiMixin:
         except Exception as e:
             logging.warning("打开日志文件夹失败: %s", e)
 
+    # ---------- 更新检查（v5.1.0）----------
+
+    def _update_check_enabled(self):
+        """启动时是否自动检查更新（默认开）。读失败当"开"，但绝不抛。"""
+        try:
+            from gui_update import SETTINGS_KEY
+            v = self.settings.value(SETTINGS_KEY, True)
+            # QSettings 从注册表读回来可能是字符串 "true"/"false"
+            if isinstance(v, str):
+                return v.strip().lower() not in ("false", "0", "no", "")
+            return bool(v)
+        except Exception:
+            return True
+
+    def _set_update_check_enabled(self, enabled):
+        try:
+            from gui_update import SETTINGS_KEY
+            self.settings.setValue(SETTINGS_KEY, bool(enabled))
+            self.settings.sync()
+            self.status_bar.showMessage(
+                "已开启启动时自动检查更新" if enabled else "已关闭启动时自动检查更新")
+        except Exception as e:
+            logging.warning("保存更新检查开关失败: %s", e)
+
+    def check_updates(self, manual=False):
+        """启动后台线程查更新。
+
+        :param manual: 用户主动点「检查更新」时为 True —— 此时**允许**反馈
+                       （查不到也要说一声）；启动时的静默检查则完全不出声。
+        """
+        try:
+            from gui_update import UpdateChecker
+            # 上一个还在跑就别再起一个（连点菜单会堆线程）
+            old = getattr(self, '_update_worker', None)
+            if old is not None and old.isRunning():
+                if manual:
+                    self.status_bar.showMessage("正在检查更新，请稍候…")
+                return
+            w = UpdateChecker(APP_VERSION, parent=None)
+            w.finished_check.connect(
+                lambda info: self._on_update_result(info, manual=manual))
+            # 两个约束必须同时满足（都踩过）：
+            #  a) **不能**把 QThread 的 parent 设为窗口：窗口被 del/gc 时，
+            #     Qt 会把子对象一起销毁；此时若线程仍在跑，直接
+            #     `QThread: Destroyed while thread is still running` + abort
+            #     （0xC0000409，无 traceback）。parent=None 让它由 Python 侧
+            #     持有，销毁时机可控。
+            #  b) **不能**把 w.finished 接到 w.deleteLater：deleteLater 由事件
+            #     循环决定何时真正 delete，同样可能与"仍在运行"撞车。
+            # 改为：由 _stop_update_worker() 先 wait 再放手（关窗与析构都调）。
+            self._update_worker = w
+            w.start()
+        except Exception as e:
+            logging.warning("启动更新检查失败: %s", e)
+            if manual:
+                self.status_bar.showMessage("检查更新失败（内部错误，详见日志）")
+
+    def _stop_update_worker(self, wait_ms=3000):
+        """停掉更新检查线程（关窗与析构都要调）。
+
+        硬约束：QThread 对象**必须在跑完后**才允许销毁，否则进程直接 abort
+        （0xC0000409，无 traceback）。这里 quit() + wait() 双保险：
+        run() 里没有事件循环，quit() 不起作用，真正起作用的是 wait()。
+        超时未结束也只记日志、不强杀 —— 该线程只做一次 HTTP 请求且有 5s
+        超时，正常不会卡住。
+        """
+        w = getattr(self, '_update_worker', None)
+        if w is None:
+            return
+        try:
+            if w.isRunning():
+                w.wait(wait_ms)
+            self._update_worker = None
+        except Exception as e:
+            logging.warning("停止更新检查线程失败: %s", e)
+
+    def _on_update_result(self, info, manual=False):
+        """更新检查结果：只动菜单文案 + 状态栏，**不弹窗**。"""
+        try:
+            if not isinstance(info, dict):
+                return
+            cur = info.get("current") or APP_VERSION
+            if not info.get("ok"):
+                if manual:
+                    self.status_bar.showMessage(
+                        "检查更新失败：{}（当前 v{}）".format(
+                            info.get("error", "未知原因"), cur))
+                return
+
+            latest = info.get("latest") or ""
+            act = getattr(self, 'act_check_update', None)
+            if info.get("has_update"):
+                # 有新版本：把菜单项改成结论，并在状态栏留一条（不闪对话框）
+                if act is not None:
+                    act.setText("发现新版本 {}（当前 v{}）".format(latest, cur))
+                    act.setToolTip(
+                        "已发布新版本 {}，当前是 v{}。\n"
+                        "下载地址：{}".format(latest, cur, info.get("url", "")))
+                self.status_bar.showMessage(
+                    "发现新版本 {}（当前 v{}），见「帮助」菜单".format(latest, cur))
+                logging.info("更新检查：发现新版本 %s（当前 %s）", latest, cur)
+            else:
+                if act is not None:
+                    act.setText("检查更新（当前 v{}，已是最新）".format(cur))
+                    act.setToolTip("上次检查：已是最新版本（远端最新 {}）".format(
+                        latest or "未取到"))
+                if manual:
+                    self.status_bar.showMessage(
+                        "已是最新版本（当前 v{}，远端最新 {}）".format(cur, latest))
+        except Exception as e:
+            logging.warning("处理更新检查结果失败: %s", e)
+
     # ---------- 停靠面板（QDockWidget）+ 布局预设（v4.29）----------
 
     # 三套布局预设：栏宽 + 各栏显隐（真正的几何由 resizeDocks / setVisible 下发）
@@ -1411,13 +1523,13 @@ class UiMixin:
         self.theme_btn.clicked.connect(lambda: self.cycle_theme())
         top_row.addWidget(self.theme_btn)
 
-        # 帮助菜单（D6）：快捷键说明 + 打开日志文件夹
+        # 帮助菜单（D6）：快捷键说明 + 打开日志文件夹 + 检查更新（v5.1.0）
         self.help_btn = QPushButton()
         self.help_btn.setProperty("variant", "ghost")
         self.help_btn.setFixedSize(36, 30)
         self.help_btn.setIconSize(QSize(17, 17))
         self.help_btn.setCursor(Qt.PointingHandCursor)
-        self.help_btn.setToolTip("帮助：快捷键说明（F1）/ 打开日志文件夹")
+        self.help_btn.setToolTip("帮助：快捷键说明（F1）/ 打开日志文件夹 / 检查更新")
         help_menu = QMenu(self.help_btn)
         act_help = QAction("快捷键与说明 (F1)", self.help_btn)
         act_help.triggered.connect(self.show_help)
@@ -1425,7 +1537,27 @@ class UiMixin:
         act_log = QAction("打开日志文件夹", self.help_btn)
         act_log.triggered.connect(self._open_log_folder)
         help_menu.addAction(act_log)
+        # 检查更新（v5.1.0）：启动时已静默查过一次，这里给用户手动重查的入口。
+        # 文案带「当前版本」，用户不必去标题栏对照。
+        self.act_check_update = QAction(
+            "检查更新（当前 v{}）".format(APP_VERSION), self.help_btn)
+        self.act_check_update.setToolTip(
+            "联网查询是否有新版本（GitHub 公开仓库）。\n"
+            "启动时会在后台静默检查一次，结果只在菜单里提示，不弹窗打扰。")
+        self.act_check_update.triggered.connect(
+            lambda: self.check_updates(manual=True))
+        help_menu.addAction(self.act_check_update)
+        help_menu.addSeparator()
+        self.act_update_toggle = QAction("启动时自动检查更新", self.help_btn)
+        self.act_update_toggle.setCheckable(True)
+        self.act_update_toggle.setChecked(self._update_check_enabled())
+        self.act_update_toggle.setToolTip(
+            "关闭后程序完全不联网检查（不发送任何请求）。\n"
+            "手动「检查更新」不受此开关影响。")
+        self.act_update_toggle.toggled.connect(self._set_update_check_enabled)
+        help_menu.addAction(self.act_update_toggle)
         self.help_btn.setMenu(help_menu)
+        self._help_menu = help_menu
         top_row.addWidget(self.help_btn)
         top_row.addStretch(1)
         root_layout.addLayout(top_row)
@@ -1512,7 +1644,11 @@ class UiMixin:
         # 只显示目录（不含文件），提升浏览速度
         self.file_system_model.setFilter(QDir.AllDirs | QDir.NoDotAndDotDot)
         # 定位到工作区（上次记住的，否则默认），并在工作区下铺开显示子文件夹
-        initial_root = self.workspace or DEFAULT_WORKSPACE
+        # v5.0.9：DEFAULT_WORKSPACE 已改为空串（不再写死开发者本机路径）。
+        # 此时**不能**把空串交给 setRootPath —— QFileSystemModel 收到 '' 会停在
+        # 无效根上，目录树是一片空白、连"这台电脑"都点不出来。空值就退回用户
+        # 主目录，只作浏览起点；工作区仍是"未设置"，等用户自己选（label 照实写）。
+        initial_root = self.workspace or DEFAULT_WORKSPACE or str(Path.home())
         self.file_system_model.setRootPath(initial_root)
         self.tree = QTreeView()
         self.tree.setModel(self.file_system_model)
@@ -1526,8 +1662,15 @@ class UiMixin:
         self.tree.doubleClicked.connect(self.on_tree_double_clicked)
         root_layout.addWidget(self.tree)
         # 单行短路径 + 完整路径 tooltip（v4.24：原来是整条长路径自动换行占 3 行）
-        self.workspace_label.setText(f"工作区: {self._short_path(initial_root)}")
-        self.workspace_label.setToolTip(f"工作区（目录树根目录）:\n{initial_root}")
+        # 工作区真没设置时别把"主目录"谎称成工作区：标签照实写「未设置」。
+        if self.workspace or DEFAULT_WORKSPACE:
+            self.workspace_label.setText(f"工作区: {self._short_path(initial_root)}")
+            self.workspace_label.setToolTip(f"工作区（目录树根目录）:\n{initial_root}")
+        else:
+            self.workspace_label.setText("工作区: 未设置")
+            self.workspace_label.setToolTip(
+                "工作区（目录树根目录）尚未设置，点右侧按钮选择。\n"
+                f"当前目录树只作浏览用，起点是：\n{initial_root}")
 
         return panel
 

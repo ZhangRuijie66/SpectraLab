@@ -21,6 +21,10 @@ splash.png / 忘了给打包脚本加 --hidden-import / exe 还是旧的 / mac �
      （**清单唯一真源**）；哈希不一致 / 目标缺失 / 源缺失 = FAIL
  10. gui_ui.py / start_gui.py / launch_hidden.py / entry_gui.py 里是否残留
      硬编码的版本号字符串（只报告，不修改）
+ 11. 发布物纯净度：打包输入 / 打包脚本里是否残留**本机绝对路径**
+     （如 D:\\北大\\...、C:\\Users\\<用户名>\\），以及发布目录里是否混入
+     数据文件（.csv/.xlsx/...）。任何命中 = FAIL。
+     理由：本仓库是公开的，且这些字面量会被逐字节写进 exe。
 
 每项打印 ✅ / ⚠️ / ❌ 与中文说明，结尾打印总结。
 
@@ -676,6 +680,129 @@ def check_hardcoded_versions(version):
             "gui_ui.py / start_gui.py / launch_hidden.py / entry_gui.py 中未发现硬编码版本号")
 
 
+# ================================================================ 检查 11（发布纯净度）
+# v5.0.9：公开仓库 + 分发的 exe 里不许出现**开发者本机路径**或**真实实验数据**。
+#
+# 为什么必须有这条自动检查：这类泄漏不会让任何测试失败——
+#   * `gui_config.DEFAULT_WORKSPACE = r'D:\北大\光谱工具\示例数据'` 曾长期存在：
+#     功能上无害（路径不存在就回退），但公开仓库里暴露了本机盘符与目录结构，
+#     而且打包后这串字面量会被**逐字节**写进 exe（strings 就能捞出来）。
+#   * 靠人肉 review 抓不住，因为改动它的人不会觉得这是问题。
+# 所以固化成 FAIL 级检查项，打包前跑一遍即失效。
+
+# 允许出现的通用写法（文档示例讲通用路径，不算泄漏）
+_PATH_ALLOW = (
+    r'C:\Users\Public',
+    '/Users/',
+    '/home/',
+    'Path.home()',
+)
+
+# 明文本地路径特征：盘符 + 中文项目名 / 具体用户名
+_LEAK_PATTERNS = [
+    # D:\北大\... 、 D:/北大/... （任何盘符 + 北大）
+    (re.compile(r'[A-Za-z]:[\\/]{1,2}北大'), '本机盘符 + 中文路径'),
+    # C:\Users\<具体用户名>\（排除 Public）
+    (re.compile(r'[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}(?!Public\b)[^\\/\s"\']+'),
+     '本机用户目录（含具体用户名）'),
+]
+
+# 会被打进 exe 的源码（打包输入集合里的 .py，外加打包脚本自身）
+_LEAK_SCAN_SUFFIX = {'.py', '.ps1', '.command', '.spec', '.bat'}
+
+# 数据文件后缀：出现在「发布目录」里即视为污染
+_DATA_SUFFIX = {'.csv', '.xlsx', '.xls', '.tsv', '.dat', '.npy', '.npz'}
+
+# 发布目录（相对 ROOT）；这些目录里的内容是要发出去的
+_RELEASE_DIRS = ['便携版', 'mac打包文件夹']
+
+# 显式允许随包发的文本文件
+_DATA_TXT_ALLOW = {'使用说明.txt', 'requirements.txt', 'LICENSE.txt'}
+
+
+def check_release_purity():
+    """发布产物纯净度：本机路径泄漏 + 数据文件混入。"""
+    leak_hits = []
+    for p in pack_input_files():
+        if p.suffix.lower() not in _LEAK_SCAN_SUFFIX:
+            continue
+        try:
+            text = p.read_text(encoding='utf-8', errors='replace')
+        except Exception:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if any(a in line for a in _PATH_ALLOW):
+                continue
+            # 纯注释行整行跳过：注释不会进 exe、也不会被执行，
+            # 里面常写"历史写法说明"（如"此前这里是 DEFAULT_WORKSPACE = r'D:\...'"），
+            # 不跳过会造成误报。真正要防的是**代码里的字面量**。
+            if stripped.startswith('#'):
+                continue
+            for rx, why in _LEAK_PATTERNS:
+                if not rx.search(line):
+                    continue
+                leak_hits.append('{}:{}  [{}]  {}'.format(
+                    p.name, lineno, why, stripped[:110]))
+                break
+    # 打包脚本自身也扫一遍（它们不进 exe，但会进公开仓库）
+    for name in ('打包便携版.ps1', '同步到mac文件夹.ps1', 'build_mac.command'):
+        p = ROOT / name
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding='utf-8', errors='replace')
+        except Exception:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if any(a in line for a in _PATH_ALLOW):
+                continue
+            if line.strip().startswith('#'):
+                continue
+            for rx, why in _LEAK_PATTERNS:
+                if rx.search(line):
+                    rec = '{}:{}  [{}]  {}'.format(
+                        name, lineno, why, line.strip()[:110])
+                    if rec not in leak_hits:
+                        leak_hits.append(rec)
+                    break
+
+    # 发布目录里的数据文件
+    data_hits = []
+    for d in _RELEASE_DIRS:
+        base = ROOT / d
+        if not base.is_dir():
+            continue
+        for f in base.rglob('*'):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() == '.txt' and f.name in _DATA_TXT_ALLOW:
+                continue
+            if f.suffix.lower() in _DATA_SUFFIX:
+                data_hits.append('{}/{}'.format(d, f.relative_to(base)))
+
+    if leak_hits or data_hits:
+        parts = []
+        if leak_hits:
+            parts.append('发现本机路径泄漏（会随源码/exe 公开）：\n        '
+                         + '\n        '.join(leak_hits[:12]))
+        if data_hits:
+            parts.append('发布目录里混入数据文件（不应随包分发）：\n        '
+                         + '\n        '.join(data_hits[:12]))
+        add('fail', '发布物纯净度（路径 / 数据）', '\n      '.join(parts))
+    else:
+        dw = ''
+        try:
+            sys.path.insert(0, str(ROOT))
+            import gui_config as _gc  # noqa
+            dw = repr(getattr(_gc, 'DEFAULT_WORKSPACE', '?'))
+        except Exception:
+            dw = '(未能导入 gui_config)'
+        add('ok', '发布物纯净度（路径 / 数据）',
+            '打包输入与发布目录里没有本机路径、没有数据文件；'
+            'DEFAULT_WORKSPACE = ' + dw)
+
+
 # ================================================================ 主流程
 def main():
     _p("=" * 70)
@@ -697,6 +824,7 @@ def main():
         check_mac_hashes(parse_sync_manifest())
         check_mac_copy_version(version)
         check_hardcoded_versions(version)
+        check_release_purity()
 
     for level, title, detail in results:
         icon = {"ok": _OK, "warn": _WARN, "fail": _FAIL}[level]

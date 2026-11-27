@@ -86,6 +86,9 @@ $args = @(
     "--hidden-import","gui_plot",
     "--hidden-import","gui_i18n",
     "--hidden-import","gui_provenance",
+    # v5.1.0：更新检查。只在函数内部 `from gui_update import ...`，
+    # PyInstaller 的静态分析抓不到这种延迟导入，不写这里会在 exe 里 ImportError。
+    "--hidden-import","gui_update",
     "--hidden-import","matplotlib.backends.backend_qt5agg",
     "--hidden-import","matplotlib.backends.backend_qtagg",
     "--workpath",$work,

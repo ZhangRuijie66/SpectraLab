@@ -140,6 +140,7 @@ echo "--- PyInstaller 打包中（约 2 分钟）---"
     --hidden-import gui_help \
     --hidden-import gui_icons \
     --hidden-import gui_log \
+    --hidden-import gui_update \
     --hidden-import matplotlib.backends.backend_qt5agg \
     --hidden-import matplotlib.backends.backend_qtagg \
     "${EXCLUDE_ARGS[@]}" \

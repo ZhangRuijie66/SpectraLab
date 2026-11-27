@@ -119,6 +119,44 @@ class AbsorptionGUI(UiMixin, DataMixin, PlotMixin, QMainWindow):
             idx = self._last_mode_index()
         if 0 <= idx < self.spectrum_type_combo.count():
             self.spectrum_type_combo.setCurrentIndex(idx)
+        # v5.1.0：启动后静默查一次更新（后台线程，不阻塞、不弹窗、失败无声）。
+        # 放在最后：此时窗口已完全就绪，用户的第一个操作不会被抢。
+        try:
+            if self._update_check_enabled():
+                # v5.1.0 修正：这里**不能**用 QTimer.singleShot(ms, lambda: ...)。
+                # singleShot 的定时器挂在全局、不随窗口销毁，而 lambda 又捕获了
+                # self —— 于是窗口被 del 后，只要 1200ms 还没到，这枚定时器就
+                # 一直持着窗口引用，GC 收不掉（回归 t_gui_window_lifecycle
+                # 实测：新建 556 个控件、回收 0 个）。
+                # 改用窗口自己拥有的 QTimer 实例（parent=self）：窗口销毁时
+                # 定时器作为子对象一并销毁，不残留引用；也不引入闭包环。
+                self._update_timer = QTimer(self)
+                self._update_timer.setSingleShot(True)
+                self._update_timer.setInterval(1200)
+                # timeout 无参 -> manual 走默认 False（静默检查）
+                self._update_timer.timeout.connect(self.check_updates)
+                self._update_timer.start()
+        except Exception as e:
+            from gui_log import log_exception
+            log_exception("初始化更新检查失败", e)
+
+    def __del__(self):
+        """析构时先等更新检查线程结束（v5.1.0）。
+
+        为什么必须在这一层兜底：``closeEvent`` 只覆盖"用户点关闭"这条路径，
+        而测试与某些异常路径是**不 close 直接 del/gc**。此时若 QThread 仍在
+        运行就被父对象一起销毁，Qt 会打印
+        ``QThread: Destroyed while thread is still running`` 然后让进程
+        直接 abort（0xC0000409，没有任何 traceback）——实测回归里就是这么炸的。
+
+        析构期不能碰 Qt 对象，但 ``QThread.wait()`` 是纯线程原语，安全。
+        整体包在 try/except 里：析构期抛异常会被 Python 打成
+        ``Exception ignored in __del__``，尽量不制造噪音。
+        """
+        try:
+            self._stop_update_worker(wait_ms=3000)
+        except Exception:
+            pass
 
 
 def main(app=None, startup_splash=None):
